@@ -20,6 +20,7 @@ SYSTEM_PROMPT = """당신은 업무 문서에서 업무 모델을 추출하는 �
 개인의 실명이나 연락처를 항목 이름, 설명, 근거 인용에 포함하지 않는다. 업무 역할 이름을 사용한다.
 업무와 무관한 내용이면 is_relevant=false, items=[]로 반환하고 업무 문서를 요청한다.
 모든 항목의 evidence_ids는 evidence 배열의 ID를 가리켜야 하며, quote는 입력에서 그대로 복사한 연속 문자열이어야 한다. 띄어쓰기, 기호, 문장부호를 고치거나 말줄임표를 덧붙이지 않는다.
+각 evidence_ids에는 그 항목의 이름, 행동, 조건을 실제로 뒷받침하는 인용만 연결한다. 관계 항목은 관계 표현과 출발점·도착점이 함께 뒷받침되는 인용을 연결한다.
 개인정보가 문장에 나오면 개인정보를 포함하지 않는 인접한 원문 구간을 그대로 인용한다.
 명시된 내용은 직접 기재, 문맥으로 연결한 내용은 문맥상 추론, 판단하기 어려운 내용은 확인 필요로 구분한다.
 응답은 설명이나 마크다운 없이 아래 JSON 형식만 반환한다.
@@ -53,7 +54,8 @@ def feature_1(text, retry_feedback=None):
             "\n\n앞선 응답을 검증하지 못했습니다. 검증 오류: " + retry_feedback
             + "\n입력 원문과 아래 JSON 규칙을 다시 확인해 오류를 바로잡은 전체 JSON을 작성하세요. "
             + "관계 항목 links에는 실제로 존재하는 서로 다른 항목 ID 두 개를 출발점, 도착점 순서로 넣으세요. "
-            + "근거 인용은 원문에서 연속된 문자열 그대로 복사하고 개인정보는 인용하지 마세요."
+            + "근거 인용은 원문에서 연속된 문자열 그대로 복사하고 개인정보는 인용하지 마세요. "
+            + "각 항목에는 그 항목의 이름, 행동, 조건 또는 관계를 실제로 뒷받침하는 인용만 연결하세요."
         )
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -65,6 +67,59 @@ def feature_1(text, retry_feedback=None):
 
 class CitationValidationError(ValueError):
     """응답의 인용문이 입력 원문에서 확인되지 않을 때 발생한다."""
+
+
+class UnsupportedEvidenceError(ValueError):
+    """인용문에 항목 내용을 뒷받침하는 표현이 없을 때 발생한다."""
+
+
+_EVIDENCE_STOPWORDS = {
+    "업무", "항목", "정보", "내용", "관련", "업무흐름", "절차", "단계", "관계",
+    "모델", "처리", "진행", "상태", "경우", "결과", "사항", "확인필요",
+}
+_KOREAN_SUFFIXES = (
+    "으로부터", "에게서", "에서는", "으로는", "에게는", "까지는", "부터는",
+    "에게", "에서", "으로", "와는", "과는", "까지", "부터", "보다", "처럼",
+    "은", "는", "이", "가", "을", "를", "의", "에", "와", "과", "도", "로", "만",
+)
+
+
+def _content_terms(value):
+    """조사 차이를 줄인 한글·영문·숫자 핵심어를 추출한다."""
+    terms = set()
+    for token in re.findall(r"[가-힣A-Za-z0-9]+", str(value).casefold()):
+        candidates = {token}
+        for suffix in _KOREAN_SUFFIXES:
+            if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+                candidates.add(token[: -len(suffix)])
+        terms.update(term for term in candidates if len(term) >= 2 and term not in _EVIDENCE_STOPWORDS)
+    return terms
+
+
+def _evidence_supports_item(item, evidence, items_by_id):
+    """인용문에 항목의 핵심 표현이 있는지 보수적으로 확인한다."""
+    quote = re.sub(r"\s+", "", evidence["quote"]).casefold()
+    details = item.get("details", {})
+    identity_text = [item.get("name", "")]
+    for key in ("predicate", "condition", "option_labels"):
+        value = details.get(key, "")
+        identity_text.extend(value if isinstance(value, list) else [value])
+
+    anchors = set().union(*(_content_terms(value) for value in identity_text))
+    matched = any(term in quote for term in anchors)
+    if item.get("type") == "관계":
+        endpoint_terms = set().union(*(
+            _content_terms(items_by_id[link].get("name", ""))
+            for link in item.get("links", []) if link in items_by_id
+        ))
+        # 관계는 관계 표현과 연결 대상 표현이 모두 인용문에서 확인되어야 한다.
+        endpoint_matched = any(term in quote for term in endpoint_terms)
+        return matched and endpoint_matched
+    if not matched:
+        # 이름만으로 표현하기 어려운 업무는 설명의 핵심어를 보조 근거로 확인한다.
+        description_terms = _content_terms(item.get("description", ""))
+        matched = any(term in quote for term in description_terms)
+    return matched
 
 
 # 바꿀 자리: 기능 함수 두 자리. 기능 1 은 업무 모델 분석이며, 비교와 승인은 아래 로컬 함수에서 처리합니다.
@@ -143,6 +198,13 @@ def parse_and_validate_response(response_text, source_text):
             labels = item.get("details", {}).get("option_labels", [])
             if len(item["links"]) < 2 or not isinstance(labels, list) or len(labels) != len(item["links"]):
                 raise ValueError("분기 항목에는 조건별 연결과 선택지가 필요합니다.")
+    items_by_id = {item["id"]: item for item in data["items"]}
+    for item in data["items"]:
+        for evidence_id in item["evidence_ids"]:
+            if not _evidence_supports_item(item, evidence_by_id[evidence_id], items_by_id):
+                raise UnsupportedEvidenceError(
+                    "항목을 뒷받침하는 표현이 연결된 인용에서 확인되지 않습니다."
+                )
     if not data["is_relevant"] and data["items"]:
         raise ValueError("업무와 무관한 입력에 업무 항목이 포함되어 있습니다.")
     return data
