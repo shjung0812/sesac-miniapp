@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from solar import chat
 
 # 바꿀 자리: SYSTEM_PROMPT 와 생성 파라미터
-SYSTEM_PROMPT = "너는 글을 요약하는 도우미다. 받은 글을 한국어 세 줄로 요약한다. 글에 없는 내용은 쓰지 않는다."
+SYSTEM_PROMPT = "너는 글을 요약하는 도우미다. 받은 글을 한국어 다섯 줄로 요약한다. 글에 없는 내용은 쓰지 않는다."
 MODEL = "solar-mini-4-5"
 TEMPERATURE = 0.3  # 낮을수록 같은 입력에 비슷한 답이 나옵니다
 MAX_TOKENS = 2000  # 답 길이의 상한(토큰 수). 작으면 답이 중간에 잘립니다
@@ -61,9 +61,9 @@ def run_feature(feature, *inputs):
 load_dotenv(".env", override=True)  # 화면을 다시 그릴 때마다 .env 를 다시 읽습니다
 
 # 바꿀 자리: 화면 글(탭 제목, 제목, 설명, 입력 칸 이름, 버튼 글자, 안내 문장)
-st.set_page_config(page_title="글 세 줄 요약")
-st.title("글 세 줄 요약")
-st.write("글을 붙여 넣고 버튼을 누르면 Solar 가 세 줄로 요약합니다.")
+st.set_page_config(page_title="글 다섯 줄 요약")
+st.title("글 다섯 줄 요약")
+st.write("글을 붙여 넣고 버튼을 누르면 Solar 가 다섯 줄로 요약합니다.")
 if not os.getenv("UPSTAGE_API_KEY"):
     st.warning("API 키가 없습니다. " + KEY_HELP)
 
