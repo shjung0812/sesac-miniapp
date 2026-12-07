@@ -1,0 +1,17 @@
+# 이 폴더 전용 파이썬 환경(uv sync 가 만듦)
+.venv/
+
+# 파이썬이 저절로 만드는 파일
+__pycache__/
+
+# Mac 이 저절로 만드는 파일
+.DS_Store
+
+# API 키를 적는 파일(GitHub 에 올리지 않음)
+.env
+
+# Streamlit 비밀 값 파일(GitHub 에 올리지 않음)
+.streamlit/secrets.toml
+
+# Playwright MCP 가 저장소 맨 위에 만드는 폴더
+.playwright-mcp/

@@ -1,0 +1,29 @@
+# push 할 때마다 바뀐 .py 파일과 requirements.md 를 Solar 에 보내고, 받은 리뷰를 그 commit 에 댓글로 답니다.
+# 이 파일과 .github/scripts/ai_review.py 는 고치지 않습니다.
+name: AI 코드 리뷰
+
+on: push  # PR 이 아니라 push 할 때마다 실행합니다
+
+permissions:
+  contents: write
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 저장소 받기
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2  # 마지막 commit 과 그 앞 commit 을 받습니다
+          persist-credentials: false
+
+      - name: Solar에 리뷰 요청
+        run: python3 .github/scripts/ai_review.py
+        env:
+          UPSTAGE_API_KEY: ${{ secrets.UPSTAGE_API_KEY }}
+
+      - name: 그 commit에 댓글 달기
+        run: gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -F body=@review.md
+        env:
+          GH_TOKEN: ${{ github.token }}
