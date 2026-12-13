@@ -6,7 +6,7 @@
 
 ## 규칙
 - 작업 전에 requirements.md 를 먼저 읽는다
-- Solar 호출은 solar.py 의 chat 함수를 쓴다
+- LLM 호출은 LangChain으로 구현한다
 - 답, 화면 글, commit 메시지는 한국어로 쓴다
 
 ## 하지 말 것

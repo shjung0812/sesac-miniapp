@@ -5,13 +5,17 @@ import re
 import uuid
 from difflib import SequenceMatcher
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
-import requests
+import openai
 import streamlit as st
 from dotenv import load_dotenv
+from langchain_core.exceptions import OutputParserException
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, ConfigDict
 
-from solar import chat
+from solar import create_chat_model
 
 load_dotenv(".env", override=False)
 
@@ -23,15 +27,15 @@ SYSTEM_PROMPT = """당신은 업무 문서에서 업무 모델을 추출하는 �
 각 evidence_ids에는 그 항목의 이름, 행동, 조건을 실제로 뒷받침하는 인용만 연결한다. 관계 항목은 관계 표현과 출발점·도착점이 함께 뒷받침되는 인용을 연결한다.
 개인정보가 문장에 나오면 개인정보를 포함하지 않는 인접한 원문 구간을 그대로 인용한다.
 명시된 내용은 직접 기재, 문맥으로 연결한 내용은 문맥상 추론, 판단하기 어려운 내용은 확인 필요로 구분한다.
-응답은 설명이나 마크다운 없이 아래 JSON 형식만 반환한다.
+응답은 아래 JSON 스키마에 맞춰 반환한다. 모든 필드를 포함한다. 해당하지 않는 predicate, condition, order는 null, option_labels는 빈 배열로 적는다. irrelevant_reason은 업무 관련 문서면 빈 문자열로 적는다.
 {
   "title": "모델 이름", "summary": "업무 요약", "is_relevant": true,
-  "irrelevant_reason": "무관한 입력일 때 이유",
+  "irrelevant_reason": "",
   "evidence": [{"id": "ev1", "quote": "입력에서 그대로 복사한 문장"}],
   "items": [
-    {"id": "item1", "type": "대상", "name": "대상 이름", "description": "설명", "links": [], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {}},
-    {"id": "item2", "type": "대상", "name": "다른 대상", "description": "설명", "links": [], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {}},
-    {"id": "rel1", "type": "관계", "name": "관계 이름", "description": "설명", "links": ["item1", "item2"], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {"predicate": "관계 종류"}}
+    {"id": "item1", "type": "대상", "name": "대상 이름", "description": "설명", "links": [], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {"predicate": null, "condition": null, "option_labels": [], "order": null}},
+    {"id": "item2", "type": "대상", "name": "다른 대상", "description": "설명", "links": [], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {"predicate": null, "condition": null, "option_labels": [], "order": null}},
+    {"id": "rel1", "type": "관계", "name": "관계 이름", "description": "설명", "links": ["item1", "item2"], "evidence_ids": ["ev1"], "interpretation": "직접 기재", "details": {"predicate": "관계 종류", "condition": null, "option_labels": [], "order": null}}
   ]
 }
 links에는 입력 문서에서 식별한 다른 항목의 실제 ID를 넣는다. 위 예시의 item1, item2는 형식 예시이므로 실제 응답에서는 실제 항목 ID로 바꾼다. 관계 항목 links에는 반드시 서로 다른 기존 항목 ID 두 개만 넣는다. 첫 ID는 출발점, 둘째 ID는 도착점이다. 관계 항목의 출발점이나 도착점을 찾지 못하면 그 관계를 만들지 않는다.
@@ -46,8 +50,56 @@ ITEM_TYPES = ("대상", "역할", "업무", "관계", "흐름", "분기")
 INTERPRETATIONS = ("직접 기재", "문맥상 추론", "확인 필요")
 
 
+class EvidenceOutput(BaseModel):
+    """구조화된 출력의 원문 근거."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    quote: str
+
+
+class ItemDetailsOutput(BaseModel):
+    """항목별 추가 정보. 모든 키를 고정해 strict JSON Schema를 만든다."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    predicate: str | None
+    condition: str | None
+    option_labels: list[str]
+    order: int | None
+
+
+class ModelItemOutput(BaseModel):
+    """대상, 역할, 업무, 관계, 흐름 또는 분기 항목."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    type: Literal["대상", "역할", "업무", "관계", "흐름", "분기"]
+    name: str
+    description: str
+    links: list[str]
+    evidence_ids: list[str]
+    interpretation: Literal["직접 기재", "문맥상 추론", "확인 필요"]
+    details: ItemDetailsOutput
+
+
+class AnalysisOutput(BaseModel):
+    """Solar가 반환할 전체 업무 모델 분석 결과."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
+    summary: str
+    is_relevant: bool
+    irrelevant_reason: str
+    evidence: list[EvidenceOutput]
+    items: list[ModelItemOutput]
+
+
 def feature_1(text, retry_feedback=None):
-    """Solar에 분석을 요청하고 JSON 응답을 돌려준다."""
+    """LangChain 스키마 기반 구조화 출력으로 Solar 분석을 요청한다."""
     request_text = "다음 문서를 분석해 업무 모델 JSON을 작성하세요.\n\n" + text
     if retry_feedback:
         request_text += (
@@ -57,12 +109,19 @@ def feature_1(text, retry_feedback=None):
             + "근거 인용은 원문에서 연속된 문자열 그대로 복사하고 개인정보는 인용하지 마세요. "
             + "각 항목에는 그 항목의 이름, 행동, 조건 또는 관계를 실제로 뒷받침하는 인용만 연결하세요."
         )
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": request_text},
-    ]
-    result = chat(messages, model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
-    return result["choices"][0]["message"]["content"]
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", "{system_prompt}"),
+        ("human", "{request_text}"),
+    ])
+    structured_model = create_chat_model(
+        model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS
+    ).with_structured_output(AnalysisOutput, method="json_schema", strict=True)
+    chain = prompt | structured_model
+    try:
+        result = chain.invoke({"system_prompt": SYSTEM_PROMPT, "request_text": request_text})
+        return result.model_dump()
+    except OutputParserException as exc:
+        raise ValueError("응답을 정의된 JSON 스키마로 검증하지 못했습니다. 다시 분석하거나 입력을 줄여 주세요.") from exc
 
 
 class CitationValidationError(ValueError):
@@ -123,14 +182,8 @@ def _evidence_supports_item(item, evidence, items_by_id):
 
 
 # 바꿀 자리: 기능 함수 두 자리. 기능 1 은 업무 모델 분석이며, 비교와 승인은 아래 로컬 함수에서 처리합니다.
-def parse_and_validate_response(response_text, source_text):
-    """Solar 응답의 JSON 구조, ID 연결, 인용문을 검증한다."""
-    cleaned = response_text.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise ValueError("응답을 JSON으로 읽을 수 없습니다. 다시 분석하거나 입력을 줄여 주세요.") from exc
+def parse_and_validate_response(data, source_text):
+    """LangChain 파서 결과의 구조, ID 연결, 인용문을 검증한다."""
     if not isinstance(data, dict) or not isinstance(data.get("evidence"), list) or not isinstance(data.get("items"), list):
         raise ValueError("응답에 evidence 또는 items 목록이 없습니다. 다시 분석해 주세요.")
     if not isinstance(data.get("is_relevant"), bool):
@@ -527,19 +580,19 @@ if st.button("분석", type="primary", disabled=(mode == "기존 모델과 비�
             st.session_state.analysis_version_id = selected_version_id if selected_version else None
         except ValueError as exc:
             st.error(f"분석 결과를 검증하지 못했습니다. {exc}")
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else 0
-            if status == 401:
-                st.error("Solar 인증에 실패했습니다. 실행 환경의 키 설정을 확인해 주세요.")
-            elif status == 429:
-                st.error("Solar 요청이 많아 잠시 대기해야 합니다. 잠시 뒤 다시 시도해 주세요.")
-            elif status >= 500:
+        except openai.AuthenticationError:
+            st.error("Solar 인증에 실패했습니다. 실행 환경의 키 설정을 확인해 주세요.")
+        except openai.RateLimitError:
+            st.error("Solar 요청이 많아 잠시 대기해야 합니다. 잠시 뒤 다시 시도해 주세요.")
+        except openai.APIStatusError as exc:
+            status = exc.status_code
+            if status >= 500:
                 st.error("Solar 서비스에 일시적인 문제가 있습니다. 잠시 뒤 다시 시도해 주세요.")
             else:
                 st.error(f"Solar 요청을 처리하지 못했습니다 (상태 코드 {status}). 모델과 주소 설정을 확인해 주세요.")
-        except requests.Timeout:
+        except openai.APITimeoutError:
             st.error("Solar 응답 시간이 초과되었습니다. 잠시 뒤 다시 시도해 주세요.")
-        except requests.RequestException:
+        except openai.APIConnectionError:
             st.error("Solar에 연결하지 못했습니다. 네트워크와 주소 설정을 확인해 주세요.")
         except Exception as exc:
             # 예외 본문을 노출하지 않아 요청/응답이나 설정값이 화면에 나타나지 않게 한다.

@@ -1,19 +1,28 @@
-# Solar 를 호출하는 chat 함수입니다. 2일차 노트북의 chat 함수와 같습니다.
-# 키는 호출할 때마다 환경 변수 UPSTAGE_API_KEY 에서 읽습니다.
-# 내 컴퓨터에서는 app.py 가 .env 를 읽어 두고, 배포한 앱에서는 Streamlit Secrets 의 값이 들어옵니다.
+# LangChain의 Solar 채팅 모델을 설정합니다.
+# 키는 환경 변수 UPSTAGE_API_KEY 에서 읽습니다.
 import os
 
-import requests
+from langchain_upstage import ChatUpstage
 
 DEFAULT_URL = "https://api.upstage.ai/v1/chat/completions"
+CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
 
 
-def chat(messages, model="solar-mini-4-5", **settings):
-    # messages 를 보내고 응답 JSON 전체(result)를 돌려줍니다. settings 에는 temperature 같은 파라미터가 들어갑니다
-    url = os.getenv("SOLAR_API_URL", DEFAULT_URL)
-    headers = {"Authorization": "Bearer " + os.getenv("UPSTAGE_API_KEY", "")}
-    body = {"model": model, "messages": messages, **settings}
-    response = requests.post(url, headers=headers, json=body, timeout=(10, 120))
-    response.raise_for_status()
-    result = response.json()
-    return result
+def _api_base_url():
+    """기존 전체 엔드포인트 설정과 LangChain의 base URL 설정을 연결한다."""
+    url = os.getenv("SOLAR_API_URL", DEFAULT_URL).rstrip("/")
+    if url.endswith(CHAT_COMPLETIONS_SUFFIX):
+        return url[: -len(CHAT_COMPLETIONS_SUFFIX)]
+    return url
+
+
+def create_chat_model(model="solar-mini-4-5", **settings):
+    """Solar 설정으로 LangChain ChatUpstage 인스턴스를 만든다."""
+    return ChatUpstage(
+        model=model,
+        api_key=os.getenv("UPSTAGE_API_KEY") or None,
+        base_url=_api_base_url(),
+        timeout=(10, 120),
+        max_retries=0,
+        **settings,
+    )

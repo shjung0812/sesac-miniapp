@@ -16,7 +16,7 @@
 | 4일차 오전 | `AGENTS.md` | 맨 아래에 README 자동 기록 규칙을 붙입니다 |
 | 4일차 오전 | `requirements.md` | 기획 정리, 요구사항 체크리스트, 테스트 입력 4개를 적습니다 |
 | 앱 화면 | `app.py` | 문서 분석, 근거 검토, 그래프, 모델 비교와 승인·버전 관리를 담당합니다 |
-| Solar 연결 | `solar.py` | Solar `chat` 호출을 담당하며, `SOLAR_API_URL`로 주소를 바꿀 수 있습니다 |
+| Solar 연결 | `solar.py` | LangChain `ChatUpstage` 모델과 Solar 설정을 제공하며, `SOLAR_API_URL`로 주소를 바꿀 수 있습니다 |
 | 읽기만 | `.github/workflows/ai-review.yml`, `.github/scripts/ai_review.py` | push 할 때마다 바뀐 .py 파일과 `requirements.md` 를 Solar 에 보내 AI 코드 리뷰 댓글을 답니다. 고치지 않습니다 |
 
 모델 이름은 `SOLAR_MODEL` 환경 변수로 지정할 수 있으며, 기본값은 `solar-mini-4-5`입니다. 비밀 키 값은 코드나 문서에 적지 않습니다.
@@ -59,30 +59,41 @@ SYSTEM_PROMPT = """당신은 업무 문서에서 업무 모델을 추출하는 �
 """
 ```
 
-#### Solar에 보내는 내용
+#### LangChain 체인으로 Solar에 보내는 내용
 
-앱은 시스템 프롬프트와 사용자가 입력한 문서를 `messages`에 넣고, `solar.py`의 `chat` 함수로 보냅니다. 모델 이름은 설정값을 사용하고, 분석 중에는 진행 상태를 화면에 보여줍니다.
+앱은 LangChain의 `ChatPromptTemplate`에 시스템 프롬프트와 사용자가 입력한 문서를 넣고, `solar.py`에서 설정한 `ChatUpstage` 모델의 `with_structured_output`에 Pydantic 스키마를 연결합니다. Solar에 JSON Schema를 전달해 형식을 생성 단계에서 제한하고, 앱에서 원문 근거와 관계 연결을 추가로 검증합니다. 모델 이름은 설정값을 사용하고, 분석 중에는 진행 상태를 화면에 보여줍니다.
 
 ```python
 def feature_1(text, retry_feedback=None):
     request_text = "다음 문서를 분석해 업무 모델 JSON을 작성하세요.\n\n" + text
     if retry_feedback:
         request_text += "\n\n앞선 응답을 검증하지 못했습니다. 검증 오류: " + retry_feedback
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": request_text},
-    ]
-    result = chat(messages, model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS)
-    return result["choices"][0]["message"]["content"]
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", "{system_prompt}"),
+        ("human", "{request_text}"),
+    ])
+    structured_model = create_chat_model(
+        model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS
+    ).with_structured_output(AnalysisOutput, method="json_schema", strict=True)
+    chain = prompt | structured_model
+    return chain.invoke(
+        {"system_prompt": SYSTEM_PROMPT, "request_text": request_text}
+    ).model_dump()
 ```
 
-`solar.py`는 실행 환경에서 API 키를 읽어 Solar 요청에 사용합니다. 키 값은 화면이나 분석 결과에 넣지 않습니다. 모델 이름과 API 주소는 각각 `SOLAR_MODEL`, `SOLAR_API_URL` 설정으로 바꿀 수 있습니다.
+`solar.py`는 `UPSTAGE_API_KEY`와 `SOLAR_API_URL` 설정으로 `ChatUpstage`를 만듭니다. API 키 값은 화면이나 분석 결과에 넣지 않습니다. 모델 이름은 `SOLAR_MODEL` 설정으로 바꿀 수 있습니다. 분석 결과 검증과 원문 인용 검증은 앱에서 계속 수행합니다.
 
 #### 응답 검증과 화면 표시
 
-Solar가 돌려준 문자열을 JSON으로 읽고, 항목 종류와 필수 값, 내부 ID 연결, 근거 ID 연결을 확인합니다. 인용문이 입력 원문 안에 실제로 있는지 확인한 다음, 항목명·행동·조건 같은 핵심 표현이 연결된 인용에도 나타나는지 검사합니다. 관계는 관계 표현과 양쪽 연결 대상이 인용에서 확인되어야 통과합니다. 응답 검증에 실패하면 오류 내용을 포함해 한 번 다시 요청하고, 재검증에도 실패한 결과는 도식으로 표시하지 않습니다.
+LangChain의 Pydantic 스키마와 `method="json_schema", strict=True` 설정으로 응답 필드와 자료형을 생성 단계에서 제한합니다. 앱은 이어서 항목 종류, 내부 ID 연결, 근거 ID 연결을 확인합니다. 인용문이 입력 원문 안에 실제로 있는지 확인한 다음, 항목명·행동·조건 같은 핵심 표현이 연결된 인용에도 나타나는지 검사합니다. 관계는 관계 표현과 양쪽 연결 대상이 인용에서 확인되어야 통과합니다. 검증에 실패하면 오류 내용을 포함해 한 번 다시 요청하고, 재검증에도 실패한 결과는 도식으로 표시하지 않습니다.
 
 검증이 끝나면 앱이 자체 내부 ID를 발급하고 항목 간 연결에도 새 ID를 적용합니다. 화면에는 대상·역할·업무 관계를 그래프로, 업무 순서를 흐름으로 표시하며 같은 결과를 항목 목록과 원문 근거로도 확인할 수 있습니다. 기존 모델과 비교한 경우에는 변경 후보별로 승인·보류·거절을 선택하고, 승인한 항목만 새 버전에 저장합니다.
+
+### STEP 2 기법 적용
+
+- **적용한 기법:** LangChain `with_structured_output`과 Pydantic 모델을 이용한 스키마 기반 구조화 출력입니다. Solar에 `method="json_schema", strict=True`로 JSON Schema를 전달합니다.
+- **적용한 곳:** [app.py](/home/shjung/Documents/project/sesac-miniapp/app.py)의 `EvidenceOutput`, `ItemDetailsOutput`, `ModelItemOutput`, `AnalysisOutput`이 응답 스키마를 정의하고, `feature_1`이 스키마를 모델에 연결합니다. [solar.py](/home/shjung/Documents/project/sesac-miniapp/solar.py)의 `create_chat_model`은 LangChain `ChatUpstage`를 구성합니다.
+- **달라진 점:** 이전에는 프롬프트로 JSON을 요청한 뒤 `JsonOutputParser`로 파싱했습니다. 이제 생성 시점부터 필드와 자료형, 허용 값, 추가 필드를 제한합니다. 구조화된 응답은 딕셔너리로 변환한 뒤 기존 검증에서 원문 인용과 항목 ID 연결을 확인합니다.
 
 ### 테스트 결과
 
@@ -136,3 +147,14 @@ Codex 가 파일을 바꿀 때마다 아래 표에 한 줄씩 더합니다(AGENT
 | 2026-12-07 | 항목과 근거 인용의 연결 검증 추가 | `app.py` | 각 항목의 핵심 표현과 인용을 대조하고 관계 양쪽 대상의 근거가 없으면 검증 오류로 처리 |
 | 2026-12-08 | presentation 폴더의 HTML 편집 모드 버튼 숨김 | `presentation/team-workflow-slides.html` | 편집 모드 버튼에 `hidden` 속성을 추가해 화면에서 감춤 |
 | 2026-12-08 | Vercel 배포 주소를 presentation 폴더에 저장 | `presentation/배포주소.txt` | 프로덕션 배포 주소를 텍스트 파일로 추가 |
+| 2026-12-08 | presentation 폴더 HTML의 편집 모드 버튼 다시 활성화 | `presentation/team-workflow-slides.html` | 편집 모드 버튼의 `hidden` 속성을 제거 |
+| 2026-12-08 | presentation 폴더 HTML의 편집 모드 버튼 숨김 및 Vercel 재배포 | `presentation/team-workflow-slides.html` | 편집 모드 버튼을 숨기고 프로덕션에 재배포 |
+| 2026-12-08 | 편집 모드 버튼 다시 표시 및 수정 내용 저장 동작 확인 | `presentation/team-workflow-slides.html` | 버튼을 다시 표시하고 브라우저 저장 동작을 확인 |
+| 2026-12-08 | presentation 폴더 HTML의 편집 모드 버튼 숨김 및 Vercel 배포 | `presentation/team-workflow-slides.html` | 버튼을 숨기고 프로덕션에 재배포 |
+| 2026-12-08 | Vercel 발표 주소 변경 | `presentation/배포주소.txt` | 새 별칭 주소를 저장 |
+| 2026-12-08 | presentation 폴더 HTML의 편집 모드 버튼 다시 표시 | `presentation/team-workflow-slides.html` | 편집 모드 버튼의 `hidden` 속성을 제거 |
+| 2026-12-13 | LangChain 사용 규칙으로 변경 | `AGENTS.md` | Solar `chat` 함수 사용 지침을 제거하고 LLM 호출은 LangChain으로 구현하도록 규칙 변경 |
+| 2026-12-13 | Solar 분석 호출을 LangChain으로 전환 | `app.py`, `solar.py`, `pyproject.toml`, `uv.lock` | 프롬프트 체인·JSON 출력 파서·`ChatUpstage`를 적용하고 API 오류 처리를 LangChain 통합에 맞게 변경 |
+| 2026-12-13 | 앱 시작 시 LangChain 출력 파서 import 오류 수정 | `app.py` | `OutputParserException`을 정의된 예외 모듈에서 가져오도록 변경 |
+| 2026-12-13 | Solar 응답을 스키마 기반 구조화 출력으로 변경 | `app.py`, `pyproject.toml`, `uv.lock` | Pydantic 응답 스키마와 strict JSON Schema 출력을 적용하고 기존 근거 검증을 유지 |
+| 2026-12-13 | STEP 2 기법 적용 설명 추가 | `README.md` | 구조화 출력 기법, 적용 파일과 함수, 기존 방식에서 달라진 점을 기록 |
