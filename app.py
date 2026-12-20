@@ -1,4 +1,5 @@
 """문서에서 업무 모델을 제안하고 근거를 검토하는 Streamlit 앱."""
+import html
 import json
 import os
 import re
@@ -13,8 +14,10 @@ import streamlit as st
 from dotenv import load_dotenv
 from langchain_core.exceptions import OutputParserException
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_upstage import UpstageEmbeddings
 from pydantic import BaseModel, ConfigDict
 
+from rag import search_similar_chunks, split_document_into_chunks
 from solar import create_chat_model
 
 load_dotenv(".env", override=False)
@@ -223,7 +226,10 @@ def parse_and_validate_response(data, source_text):
         if not isinstance(item.get("details", {}), dict):
             raise ValueError("항목 세부 정보 형식이 올바르지 않습니다.")
         details = item.get("details", {})
-        if any(key in details and not isinstance(details[key], str) for key in ("predicate", "condition")):
+        if any(
+            key in details and details[key] is not None and not isinstance(details[key], str)
+            for key in ("predicate", "condition")
+        ):
             raise ValueError("관계 또는 분기 세부 정보 형식이 올바르지 않습니다.")
         if "option_labels" in details and (not isinstance(details["option_labels"], list) or not all(isinstance(label, str) for label in details["option_labels"])):
             raise ValueError("분기 선택지 형식이 올바르지 않습니다.")
@@ -386,11 +392,20 @@ def _escape_dot(value):
     return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def _graph_edge_label(value):
+    escaped = html.escape(str(value), quote=False).replace("\n", "<BR/>")
+    return (
+        '<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="4">'
+        f'<TR><TD BGCOLOR="#fff4cc"><FONT COLOR="#243b53">{escaped}</FONT></TD></TR>'
+        "</TABLE>>"
+    )
+
+
 def _graph_dot(items):
     node_items = [item for item in items if item["type"] != "관계"]
     by_id = {item["id"]: item for item in items}
     shape = {"대상": "ellipse", "역할": "box", "업무": "box", "흐름": "box", "분기": "diamond"}
-    lines = ["digraph 업무모델 {", "  rankdir=LR;", '  graph [bgcolor="transparent", nodesep="0.45", ranksep="0.65"];', '  node [fontname="sans-serif", style="filled", fillcolor="#eef4ff", color="#6684b8"];', '  edge [fontname="sans-serif", color="#61718d"];']
+    lines = ["digraph 업무모델 {", "  rankdir=LR;", '  graph [bgcolor="transparent", nodesep="0.45", ranksep="0.65"];', '  node [fontname="sans-serif", style="filled", fillcolor="#eef4ff", color="#6684b8"];', '  edge [fontname="sans-serif", color="#61718d", fontcolor="#243b53"];']
     for item in node_items:
         label = item["name"]
         if item["type"] == "분기" and item.get("details", {}).get("condition"):
@@ -401,13 +416,13 @@ def _graph_dot(items):
             source, target = item["links"]
             if source in by_id and target in by_id:
                 label = item.get("details", {}).get("predicate") or item["name"]
-                lines.append(f'  "{_escape_dot(source)}" -> "{_escape_dot(target)}" [label="{_escape_dot(label)}"];')
+                lines.append(f'  "{_escape_dot(source)}" -> "{_escape_dot(target)}" [label={_graph_edge_label(label)}];')
         elif item["type"] != "관계":
             labels = item.get("details", {}).get("option_labels", []) if item["type"] == "분기" else []
             for index, target in enumerate(item.get("links", [])):
                 if target in by_id and target != item["id"]:
                     label = labels[index] if index < len(labels) else ""
-                    lines.append(f'  "{_escape_dot(item["id"])}" -> "{_escape_dot(target)}" [label="{_escape_dot(label)}"];')
+                    lines.append(f'  "{_escape_dot(item["id"])}" -> "{_escape_dot(target)}" [label={_graph_edge_label(label)}];')
     lines.append("}")
     return "\n".join(lines)
 
@@ -504,6 +519,8 @@ if "analysis" not in st.session_state:
     st.session_state.analysis = None
 if "source_text" not in st.session_state:
     st.session_state.source_text = ""
+if "rag_answer" not in st.session_state:
+    st.session_state.rag_answer = None
 
 with st.sidebar:
     st.subheader("저장된 업무 모델")
@@ -552,6 +569,7 @@ if len(document) > MAX_DOCUMENT_CHARS:
 
 if st.button("분석", type="primary", disabled=(mode == "기존 모델과 비교하기" and not selected_model_id)):
     st.session_state.analysis = None
+    st.session_state.rag_answer = None
     if not document.strip():
         st.info("입력 칸이 비어 있습니다. 업무 문서를 입력해 주세요.")
     elif len(document) > MAX_DOCUMENT_CHARS:
@@ -601,6 +619,66 @@ if st.button("분석", type="primary", disabled=(mode == "기존 모델과 비�
 analysis = st.session_state.analysis
 if analysis:
     _render_analysis(analysis)
+    if st.session_state.source_text:
+        st.markdown("#### 이 문서에 질문하기")
+        st.caption("입력한 원문에서 질문과 관련된 문장을 찾아 답변합니다.")
+        with st.form("document_question_form"):
+            question = st.text_input(
+                "질문", placeholder="예: 재고가 없으면 어떻게 처리해?"
+            )
+            question_submitted = st.form_submit_button("질문하기")
+        if question_submitted:
+            if not question.strip():
+                st.info("질문을 입력해 주세요.")
+            else:
+                try:
+                    chunks = split_document_into_chunks(st.session_state.source_text)
+                    embeddings = UpstageEmbeddings(model="solar-embedding-1-large")
+                    retrieved = search_similar_chunks(question, chunks, embeddings, top_k=3)
+                    if not retrieved:
+                        st.info("질문과 관련된 원문을 찾지 못했습니다.")
+                    else:
+                        context = "\n".join(
+                            f"[{index}] {chunk['text']}"
+                            for index, chunk in enumerate(retrieved, start=1)
+                        )
+                        question_prompt = ChatPromptTemplate.from_messages([
+                            (
+                                "system",
+                                "당신은 입력 문서에 답하는 도우미다. 제공된 원문 조각만 근거로 답한다. "
+                                "원문에서 확인할 수 없는 내용은 문서에 없다고 말한다. 추측하거나 외부 지식을 보태지 않는다.",
+                            ),
+                            ("human", "질문: {question}\n\n검색된 원문 조각:\n{context}"),
+                        ])
+                        answer = (question_prompt | create_chat_model(
+                            model=MODEL, temperature=TEMPERATURE, max_tokens=1200
+                        )).invoke({"question": question, "context": context})
+                        st.session_state.rag_answer = {
+                            "question": question,
+                            "answer": answer.content,
+                            "sources": retrieved,
+                        }
+                except openai.AuthenticationError:
+                    st.error("Solar 인증에 실패했습니다. 실행 환경의 키 설정을 확인해 주세요.")
+                except openai.RateLimitError:
+                    st.error("Solar 요청이 많아 잠시 대기해야 합니다. 잠시 뒤 다시 시도해 주세요.")
+                except openai.APIStatusError as exc:
+                    if exc.status_code >= 500:
+                        st.error("Solar 서비스에 일시적인 문제가 있습니다. 잠시 뒤 다시 시도해 주세요.")
+                    else:
+                        st.error(f"Solar 요청을 처리하지 못했습니다 (상태 코드 {exc.status_code}). 모델과 주소 설정을 확인해 주세요.")
+                except (openai.APITimeoutError, openai.APIConnectionError):
+                    st.error("Solar에 연결하지 못했습니다. 잠시 뒤 다시 시도해 주세요.")
+                except Exception:
+                    st.error("문서 질문 처리에 실패했습니다. 연결 상태와 모델 설정을 확인한 뒤 다시 시도해 주세요.")
+        if st.session_state.rag_answer:
+            st.markdown("**질문**")
+            st.write(st.session_state.rag_answer["question"])
+            st.markdown("**답변**")
+            st.write(st.session_state.rag_answer["answer"])
+            st.markdown("**검색된 원문**")
+            for index, chunk in enumerate(st.session_state.rag_answer["sources"], start=1):
+                st.caption(f"원문 {index} · {chunk['text']}")
     if analysis.get("is_relevant") and analysis.get("items"):
         if st.session_state.get("analysis_mode") == "새 업무 모델 만들기":
             if st.button("현재 결과를 새 업무 모델로 저장"):
